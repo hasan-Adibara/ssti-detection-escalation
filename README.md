@@ -1,8 +1,8 @@
 # SSTI: detection ladders, engine fingerprints, and the walk to code execution
 
-Server-side template injection hides in the features teams forget are templates: email bodies with variable substitution, PDF and invoice generators, CMS preview panes, theme editors, marketing-content fields, error pages composed from user input. Detection is easy once you probe correctly; the real work is the engine fingerprint and the escalation chain, which differ enough per engine that a generic payload list is worse than useless -- it trips filters, burns requests, and teaches you nothing. My operating thesis after years of chasing these: SSTI is never a filter problem, it is a design decision -- the developer decided user input and program code should pass through the same compiler -- and no amount of payload hygiene fixes a design decision.
+Server-side template injection hides in the features teams forget are templates: email bodies with variable substitution, PDF and invoice generators, CMS preview panes, theme editors, marketing-content fields, error pages composed from user input. Detection is easy once you probe correctly; the real work is the engine fingerprint and the escalation chain, which differ enough per engine that a generic payload list is worse than useless -- it trips filters, burns requests, and teaches you nothing. My operating thesis after years of chasing these: SSTI is not a filter problem, it is a design decision -- user input and program code passing through the same compiler -- and no payload hygiene fixes a design decision.
 
-I map the whole class with what I call the evaluation spectrum. Every injection point sits somewhere on a line from "text substitution" (the value is escaped and inserted, nothing evaluates) through "expression evaluation" (arithmetic and property access run, arbitrary calls blocked) to "code execution" (the template language is the application language). The spectrum matters because each stage has its own evidence, its own severity, and -- the part operators miss -- its own walk length: from expression evaluation to execution it is one hop in Freemarker and ERB, three to six hops in sandboxed Jinja2, and sometimes unreachable in locked-down Twig. Estimating the walk length before you start tells you whether this sink is worth the afternoon: a Freemarker sink at one hop is a finding before lunch; a sandboxed Jinja2 sink with published bypasses already patched is a research project, not an engagement task.
+I map the whole class with what I call the evaluation spectrum. Every injection point sits somewhere on a line from "text substitution" (the value is escaped and inserted, nothing evaluates) through "expression evaluation" (arithmetic and property access run, arbitrary calls blocked) to "code execution" (the template language is the application language). The spectrum matters because each stage has its own evidence, its own severity, and -- the part operators miss -- its own walk length: from expression evaluation to execution it is one hop in Freemarker and ERB, three to six hops in sandboxed Jinja2, and sometimes unreachable in locked-down Twig. Estimating walk length up front tells you whether the sink is worth the afternoon: a Freemarker sink at one hop is a finding before lunch; a sandboxed Jinja2 sink with published bypasses already patched is a research project, not an engagement task.
 
 ## The detection ladder, in order
 
@@ -74,6 +74,35 @@ Defenders consistently make two errors. First, they assume the template engine i
 One write-up changed how I handle these: on a media-sector engagement the SSTI lived in a "sender name" field of an email campaign builder, and the first two testers before me had tested the *body* field and reported the feature clean. The engine evaluates every interpolated field in the template, not the one with the big text box -- so when you find one SSTI, check every feature built on the same rendering call, because one sink is rarely alone.
 
 **Template injection is not a filter problem -- it is the moment a developer decided user input and program code should go through the same compiler, and no payload list fixes a design decision.**
+
+## The Dialectic
+
+Objection one: "Modern frameworks escape everything -- SSTI is a 2015 problem." Escaping handles data; it does nothing for source. The injection happens when user input reaches the template engine as source -- `render_template_string(user_input)` instead of `render_template(fixed, v=user_input)` -- and no autoescape changes that. The features that produce these calls (PDF generators, email builders, preview panes) are assembled after the framework security defaults were written, usually from a Stack Overflow answer. Objection two: "Sandboxes contain the damage." The sandbox governs one rendering call, both major sandboxes have bypass history, and the same input usually reaches an unsandboxed sibling call. Objection three, the honest one: "Nobody would design it this way -- it is one legacy endpoint." Agreed -- SSTI is one endpoint where user input crossed into the compiler, so the fix is finding the call site. But the objection cuts the other way: the pattern that produced one endpoint usually produced siblings, and the sibling check is part of the assessment.
+
+## The End-to-End Trace
+
+One engagement, condensed to its sequence. Minute one: the marketing-content field on a campaign builder returns `49` from `{{7*7}}` -- Jinja2 family. Minute three: a syntax error returns a `TemplateSyntaxError` naming the template path -- engine confirmed, renders server-side. Minute five: the persistence probe -- save the field, reload the preview, the marker renders again: stored. No live escalation until cache behavior is known. Minute twelve: the sibling sweep -- the builder also renders sender name, subject, and footer through the same call; sender name is unsandboxed, the body sits behind `SandboxedEnvironment`. Minute twenty: class enumeration finds a subclass wrapping `subprocess`. Minute twenty-five, on approval: `id` renders in the preview. Report: stored SSTI, unsandboxed render, command execution proven once. Three prior tests had marked the body field clean and stopped -- the sibling sweep was the entire finding.
+
+## The Actor-Tier Analysis
+
+Who actually exploits SSTI, and what they do with it.
+
+| Actor tier | Typical sink they use | Objective | What stops them |
+|---|---|---|---|
+| opportunistic scanner | public preview/export endpoints | defacement, proof of access | WAF CRS 932xxx rules, field escaping |
+| organized intrusion actor | stored template fields, email builders | persistent server foothold | sandbox + structural fix (input as data) |
+| insider / low-trust user | CMS theme or template editors | code execution by design | treating template authorship as code authorship |
+| ransomware operator | anything reaching exec on internet-facing apps | deployment staging | egress control, host telemetry on process spawn |
+
+The scanner tier produces the "we tested SSTI, we are fine" confidence the organized tier exploits quietly through a stored field. The insider tier is unique to this class -- CMS features that let marketing users edit templates are code-authorship interfaces in a content-management costume, and access belongs with engineering governance, not marketing permissions. Prioritization: structural call-site fix first (kills every tier), sandbox second, WAF rules last -- they stop only the noisiest tier.
+
+## The Detection Rule
+
+The best-yield rule is host telemetry on the render worker. Condition: a process spawn (`execve`/Sysmon Event ID 1) from a web or rendering worker where the command is a shell or interpreter (`sh`, `bash`, `python`, `powershell`) and no deploy or CI process sits in the parent chain. Threshold: any occurrence is critical on a production tier. Pairs with a WAF/app-log rule on arithmetic markers in parameters (`7*7`, `{{`, `${`, `<%=`) at low severity -- the scanner fingerprint -- and an error-log rule on template exceptions naming engine internals (quieter fingerprinting). Known false positives: image pipelines (ImageMagick delegates shell out legitimately), PDF renderers with embedded scripting, and scheduled batch renders (allowlist the service account). Tune the parent-chain check first: legitimate renderers sometimes shell out, but almost never from a request-triggered worker.
+
+## Hunt-Next
+
+Where the class is going and what I test next, in yield order. First: template engines in AI application stacks -- prompt builders interpolating user input through Jinja2-style engines before model calls, SSTI with a model downstream and an exfiltration channel in the template HTTP reach. Second: low-code and internal-tool platforms, where admins author expressions in template syntax with database credentials attached. Third: document-generation SaaS, where customer input reaches template engines in vendor infrastructure the customer cannot patch. Fourth: systematic sibling-call sweeps -- most reports find the first sink and stop. Fifth: new sandbox releases, tested against their published bypass history within weeks of each patch. The engines get safer; the features on top of them keep being assembled by whoever ships the sprint.
 
 ---
 
