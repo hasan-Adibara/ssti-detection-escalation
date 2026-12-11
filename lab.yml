@@ -1,0 +1,26 @@
+# Lab: SSTI detection ladder against a deliberately naive template renderer.
+# The lab engine implements only {{expr}} arithmetic on literals -- no real
+# template engine, no code execution, no file access anywhere in the chain.
+#
+# One-shot setup (no external images beyond python, under 2 minutes):
+#   docker run --rm -v ${PWD}/..:/work -w /work python:3.11-slim \
+#     python v5-poc/ssti-detection-escalation-poc.py
+#
+# Expected: the ladder output -- {{7*7}} -> 49 (math evaluated),
+# {{7*'7'}} -> 7777777 (jinja2 family), blocked expressions render "OK"
+# (the blind-sink shape), and a final [verdict] line with the fingerprint.
+#
+# To swap in a REAL Jinja2 lab later (still local-only):
+#   docker run --rm -it python:3.11-slim sh -c "pip install jinja2 && python"
+#   >>> from jinja2 import Template; Template('Hello {{7*7}}').render()
+#   'Hello 49'   <-- same ladder applies against your own instance only
+#
+# Compose equivalent:
+services:
+  ssti-lab:
+    image: python:3.11-slim
+    working_dir: /work
+    volumes:
+      - ..:/work
+    command: python v5-poc/ssti-detection-escalation-poc.py
+    network_mode: host
